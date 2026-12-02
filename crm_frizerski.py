@@ -221,8 +221,18 @@ st.markdown(
 
 if "edit_id" not in st.session_state:
     st.session_state.edit_id = None
+if "forma_ver" not in st.session_state:
+    st.session_state.forma_ver = 0
+if "mobile_form_open" not in st.session_state:
+    st.session_state.mobile_form_open = False
+if "status_poruka" not in st.session_state:
+    st.session_state.status_poruka = None
 
 st.markdown("### ✂️ Salon Manager Pro")
+
+if st.session_state.status_poruka:
+    st.success(st.session_state.status_poruka)
+    st.session_state.status_poruka = None
 
 svi_podaci = dohvati_podatke()
 aktivni = svi_podaci[svi_podaci["status"] == 0].copy()
@@ -255,11 +265,27 @@ if st.session_state.edit_id:
             pass
 
 
+def resetiraj_formu_i_zatvori(poruka=None):
+    st.session_state.edit_id = None
+    st.session_state.forma_ver += 1
+    st.session_state.mobile_form_open = False
+    if poruka:
+        st.session_state.status_poruka = poruka
+        st.toast(poruka, icon="✅")
+
+
 def render_forma_termina(prefiks):
+    ver = st.session_state.forma_ver
+    edit_tag = st.session_state.edit_id or "new"
+
     if st.session_state.edit_id:
         st.info(f"Uređujete termin klijenta #{st.session_state.edit_id}")
 
-    n_dat = st.date_input("Datum termina", datum_def.date(), key=f"{prefiks}_dat")
+    n_dat = st.date_input(
+        "Datum termina",
+        datum_def.date(),
+        key=f"{prefiks}_dat_{ver}_{edit_tag}",
+    )
     dostupna_vremena = izracunaj_slobodna_vremena(
         n_dat, aktivni, st.session_state.edit_id
     )
@@ -268,13 +294,18 @@ def render_forma_termina(prefiks):
         dostupna_vremena.append(trenutno_vrijeme_tekst)
         dostupna_vremena.sort()
 
-    with st.form(f"forma_rezervacija_{prefiks}"):
-        n_ime = st.text_input("Ime i prezime", value=ime_def)
-        n_tel = st.text_input("Telefon", value=tel_def)
+    with st.form(f"forma_rezervacija_{prefiks}_{ver}_{edit_tag}"):
+        n_ime = st.text_input(
+            "Ime i prezime", value=ime_def, key=f"{prefiks}_ime_{ver}_{edit_tag}"
+        )
+        n_tel = st.text_input(
+            "Telefon", value=tel_def, key=f"{prefiks}_tel_{ver}_{edit_tag}"
+        )
         n_usl = st.selectbox(
             "Usluga",
             popis_usluga if popis_usluga else ["Šišanje"],
             index=popis_usluga.index(usl_def) if usl_def in popis_usluga else 0,
+            key=f"{prefiks}_usl_{ver}_{edit_tag}",
         )
 
         if dostupna_vremena:
@@ -286,13 +317,17 @@ def render_forma_termina(prefiks):
                     if trenutno_vrijeme_tekst in dostupna_vremena
                     else 0
                 ),
+                key=f"{prefiks}_vri_{ver}_{edit_tag}",
             )
         else:
             n_vri = None
             st.warning("Nema slobodnih termina za odabrani datum.")
 
         n_trajanje = st.select_slider(
-            "Trajanje (min)", options=[30, 60, 90, 120, 180], value=trajanje_def
+            "Trajanje (min)",
+            options=[30, 60, 90, 120, 180],
+            value=trajanje_def,
+            key=f"{prefiks}_traj_{ver}_{edit_tag}",
         )
 
         if st.form_submit_button("💾 Spremi termin", use_container_width=True):
@@ -309,13 +344,14 @@ def render_forma_termina(prefiks):
                 ).time() and kraj_dt.time() != datetime.strptime("00:00", "%H:%M").time():
                     st.error("❌ Termin izlazi iz radnog vremena (16:00)!")
                 else:
+                    ime_cisto = n_ime.strip()
                     with get_conn() as conn:
                         c = conn.cursor()
                         if st.session_state.edit_id:
                             c.execute(
                                 "UPDATE klijenti SET ime=?, telefon=?, usluga=?, datum=?, kraj_termina=? WHERE id=?",
                                 (
-                                    n_ime.strip(),
+                                    ime_cisto,
                                     n_tel.strip(),
                                     n_usl,
                                     s_str,
@@ -323,22 +359,27 @@ def render_forma_termina(prefiks):
                                     st.session_state.edit_id,
                                 ),
                             )
+                            poruka = f"Ažuriran termin za {ime_cisto} ({format_datum_hr(n_dat.strftime('%Y-%m-%d'))} u {n_vri})."
                         else:
                             c.execute(
                                 "INSERT INTO klijenti (ime, telefon, usluga, datum, kraj_termina, status) VALUES (?,?,?,?,?,0)",
-                                (n_ime.strip(), n_tel.strip(), n_usl, s_str, e_str),
+                                (ime_cisto, n_tel.strip(), n_usl, s_str, e_str),
                             )
+                            poruka = f"Spremljen novi termin za {ime_cisto} ({format_datum_hr(n_dat.strftime('%Y-%m-%d'))} u {n_vri})."
                         conn.commit()
-                    st.session_state.edit_id = None
+                    resetiraj_formu_i_zatvori(poruka)
                     st.rerun()
             else:
                 st.error("Ispuni ime, telefon i vrijeme.")
 
-    if st.session_state.edit_id or st.button(
-        "➕ Novi termin", key=f"{prefiks}_novi", use_container_width=True
-    ):
-        st.session_state.edit_id = None
-        st.rerun()
+    if st.session_state.edit_id or st.session_state.mobile_form_open:
+        if st.button(
+            "✖️ Zatvori / Očisti",
+            key=f"{prefiks}_zatvori_{ver}_{edit_tag}",
+            use_container_width=True,
+        ):
+            resetiraj_formu_i_zatvori()
+            st.rerun()
 
     return n_dat, dostupna_vremena
 
@@ -352,10 +393,14 @@ tab1, tab2, tab3 = st.tabs(["📅 Aktivni", "✅ Obavljeni", "💰 Cjenik"])
 
 # --- TAB 1: AKTIVNI TERMINI ---
 with tab1:
-    with st.expander(
-        "✏️ Uređivanje termina" if st.session_state.edit_id else "➕ Novi termin (brzi upis)",
-        expanded=bool(st.session_state.edit_id),
-    ):
+    if st.session_state.edit_id:
+        naslov_forme = f"✏️ Uređivanje termina #{st.session_state.edit_id}"
+        forma_otvorena = True
+    else:
+        naslov_forme = "➕ Novi termin (brzi upis)"
+        forma_otvorena = st.session_state.mobile_form_open
+
+    with st.expander(naslov_forme, expanded=forma_otvorena):
         n_dat_mob, dostupna_mob = render_forma_termina("mob")
 
     with st.expander("🔍 Slobodni termini za odabrani dan", expanded=False):
@@ -402,6 +447,7 @@ with tab1:
                     st.rerun()
                 if b2.button("📝 Uredi", key=f"ed_{red['id']}", use_container_width=True):
                     st.session_state.edit_id = red["id"]
+                    st.session_state.mobile_form_open = True
                     st.rerun()
                 if b3.button("🗑️ Obriši", key=f"dl_{red['id']}", use_container_width=True):
                     with get_conn() as conn:
