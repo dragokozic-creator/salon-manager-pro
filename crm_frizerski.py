@@ -5,6 +5,12 @@ import sys
 import pandas as pd
 import streamlit as st
 
+try:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+except ImportError:
+    psycopg2 = None
+
 
 def get_app_dir():
     """Vraća mapu u kojoj se nalazi .exe ili glavna skripta."""
@@ -17,10 +23,125 @@ DB_PATH = os.path.join(get_app_dir(), "frizerski_crm.db")
 REFERENTNI_DATUM_ZAKON = date(2026, 9, 10)
 
 
+def get_secret_value(key, default=None):
+    try:
+        if key in st.secrets:
+            return st.secrets[key]
+    except Exception:
+        pass
+    return os.environ.get(key, default)
+
+
+def get_database_url():
+    url = get_secret_value("DATABASE_URL")
+    return str(url).strip() if url else ""
+
+
+def is_postgres():
+    return bool(get_database_url())
+
+
+# --- KONEKCIJA I UPITI (POSTGRESQL / SUPABASE + SQLITE FALLBACK) ---
+class DbCursorWrapper:
+    def __init__(self, cursor, use_pg):
+        self._cur = cursor
+        self._use_pg = use_pg
+
+    def _adapt_sql(self, sql):
+        return sql.replace("?", "%s") if self._use_pg else sql
+
+    def execute(self, sql, params=None):
+        adapted = self._adapt_sql(sql)
+        if params is None:
+            self._cur.execute(adapted)
+        else:
+            self._cur.execute(adapted, params)
+        return self
+
+    def executemany(self, sql, seq_of_params):
+        adapted = self._adapt_sql(sql)
+        self._cur.executemany(adapted, seq_of_params)
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+
+class DbConnectionWrapper:
+    def __init__(self, raw_conn, use_pg):
+        self._conn = raw_conn
+        self._use_pg = use_pg
+
+    def cursor(self):
+        return DbCursorWrapper(self._conn.cursor(), self._use_pg)
+
+    def read_sql(self, sql, params=None):
+        adapted = sql.replace("?", "%s") if self._use_pg else sql
+        if self._use_pg:
+            return pd.read_sql_query(adapted, self._conn, params=params)
+        return pd.read_sql_query(adapted, self._conn, params=params or ())
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self._conn.commit()
+        else:
+            self._conn.rollback()
+        self._conn.close()
+
+
 def get_conn():
-    return sqlite3.connect(DB_PATH)
+    db_url = get_database_url()
+    if db_url:
+        if psycopg2 is None:
+            raise RuntimeError(
+                "Nedostaje paket 'psycopg2-binary'. Dodaj 'psycopg2-binary' u requirements.txt."
+            )
+        conn = psycopg2.connect(db_url)
+        return DbConnectionWrapper(conn, use_pg=True)
+
+    conn = sqlite3.connect(DB_PATH)
+    return DbConnectionWrapper(conn, use_pg=False)
 
 
+# --- PRIJAVA LOZINKOM ---
+def provjeri_lozinku():
+    lozinka_konf = get_secret_value("APP_PASSWORD")
+    if not lozinka_konf:
+        return True
+
+    if st.session_state.get("prijavljen"):
+        return True
+
+    st.markdown("### 🔐 Prijava u aplikaciju salona")
+    st.caption("Unesi lozinku za pristup terminima i cjeniku.")
+
+    with st.form("forma_prijava"):
+        unesena = st.text_input("Lozinka", type="password")
+        potvrdi = st.form_submit_button("Prijavi se", use_container_width=True)
+
+        if potvrdi:
+            if unesena == str(lozinka_konf):
+                st.session_state.prijavljen = True
+                st.rerun()
+            else:
+                st.error("Pogrešna lozinka.")
+
+    return False
+
+
+# --- FORMATIRANJE DATUMA I CIJENA ---
 def format_datum_hr(datum_str):
     if not datum_str:
         return "10.09.2026."
@@ -45,65 +166,6 @@ def parse_datum_obj(datum_str):
     return REFERENTNI_DATUM_ZAKON
 
 
-# --- LOGIKA BAZE PODATAKA ---
-def init_db():
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute(
-        """CREATE TABLE IF NOT EXISTS klijenti 
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT, ime TEXT, telefon TEXT, 
-                  usluga TEXT, datum TEXT, kraj_termina TEXT, status INTEGER DEFAULT 0)"""
-    )
-    try:
-        c.execute("ALTER TABLE klijenti ADD COLUMN kraj_termina TEXT")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        c.execute("ALTER TABLE klijenti ADD COLUMN status INTEGER DEFAULT 0")
-    except sqlite3.OperationalError:
-        pass
-
-    c.execute(
-        """CREATE TABLE IF NOT EXISTS cjenik 
-                 (usluga TEXT PRIMARY KEY, cijena REAL, 
-                  sidrena_cijena REAL, datum_sidra TEXT DEFAULT '2026-09-10')"""
-    )
-    try:
-        c.execute("ALTER TABLE cjenik ADD COLUMN sidrena_cijena REAL")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        c.execute(
-            "ALTER TABLE cjenik ADD COLUMN datum_sidra TEXT DEFAULT '2026-09-10'"
-        )
-    except sqlite3.OperationalError:
-        pass
-
-    c.execute(
-        """UPDATE cjenik 
-           SET sidrena_cijena = cijena 
-           WHERE sidrena_cijena IS NULL"""
-    )
-    c.execute(
-        """UPDATE cjenik 
-           SET datum_sidra = '2026-09-10' 
-           WHERE datum_sidra IS NULL OR TRIM(datum_sidra) = ''"""
-    )
-
-    c.execute("SELECT COUNT(*) FROM cjenik")
-    if c.fetchone()[0] == 0:
-        usluge = [
-            ("Šišanje", 15.0, 15.0, "2026-09-10"),
-            ("Bojanje", 40.0, 40.0, "2026-09-10"),
-            ("Feniranje", 10.0, 10.0, "2026-09-10"),
-            ("Svečana frizura", 50.0, 50.0, "2026-09-10"),
-        ]
-        c.executemany("INSERT INTO cjenik VALUES (?,?,?,?)", usluge)
-
-    conn.commit()
-    conn.close()
-
-
 def format_eur(iznos):
     if iznos is None or pd.isna(iznos):
         return "—"
@@ -117,16 +179,104 @@ def format_sidrena_oznaka(sidrena_cijena, datum_sidra):
     return f"Cijena na dan {oznaka_datuma}: {float(sidrena_cijena):.2f} €"
 
 
+# --- LOGIKA BAZE PODATAKA ---
+def init_db():
+    use_pg = is_postgres()
+    with get_conn() as conn:
+        c = conn.cursor()
+        if use_pg:
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS klijenti (
+                    id SERIAL PRIMARY KEY,
+                    ime TEXT,
+                    telefon TEXT,
+                    usluga TEXT,
+                    datum TEXT,
+                    kraj_termina TEXT,
+                    status INTEGER DEFAULT 0
+                )"""
+            )
+            c.execute(
+                "ALTER TABLE klijenti ADD COLUMN IF NOT EXISTS kraj_termina TEXT"
+            )
+            c.execute(
+                "ALTER TABLE klijenti ADD COLUMN IF NOT EXISTS status INTEGER DEFAULT 0"
+            )
+
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS cjenik (
+                    usluga TEXT PRIMARY KEY,
+                    cijena DOUBLE PRECISION,
+                    sidrena_cijena DOUBLE PRECISION,
+                    datum_sidra TEXT DEFAULT '2026-09-10'
+                )"""
+            )
+            c.execute(
+                "ALTER TABLE cjenik ADD COLUMN IF NOT EXISTS sidrena_cijena DOUBLE PRECISION"
+            )
+            c.execute(
+                "ALTER TABLE cjenik ADD COLUMN IF NOT EXISTS datum_sidra TEXT DEFAULT '2026-09-10'"
+            )
+        else:
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS klijenti 
+                         (id INTEGER PRIMARY KEY AUTOINCREMENT, ime TEXT, telefon TEXT, 
+                          usluga TEXT, datum TEXT, kraj_termina TEXT, status INTEGER DEFAULT 0)"""
+            )
+            try:
+                c.execute("ALTER TABLE klijenti ADD COLUMN kraj_termina TEXT")
+            except sqlite3.OperationalError:
+                pass
+            try:
+                c.execute("ALTER TABLE klijenti ADD COLUMN status INTEGER DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
+
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS cjenik 
+                         (usluga TEXT PRIMARY KEY, cijena REAL, 
+                          sidrena_cijena REAL, datum_sidra TEXT DEFAULT '2026-09-10')"""
+            )
+            try:
+                c.execute("ALTER TABLE cjenik ADD COLUMN sidrena_cijena REAL")
+            except sqlite3.OperationalError:
+                pass
+            try:
+                c.execute(
+                    "ALTER TABLE cjenik ADD COLUMN datum_sidra TEXT DEFAULT '2026-09-10'"
+                )
+            except sqlite3.OperationalError:
+                pass
+
+        c.execute(
+            """UPDATE cjenik 
+               SET sidrena_cijena = cijena 
+               WHERE sidrena_cijena IS NULL"""
+        )
+        c.execute(
+            """UPDATE cjenik 
+               SET datum_sidra = '2026-09-10' 
+               WHERE datum_sidra IS NULL OR TRIM(datum_sidra) = ''"""
+        )
+
+        c.execute("SELECT COUNT(*) FROM cjenik")
+        if c.fetchone()[0] == 0:
+            usluge = [
+                ("Šišanje", 15.0, 15.0, "2026-09-10"),
+                ("Bojanje", 40.0, 40.0, "2026-09-10"),
+                ("Feniranje", 10.0, 10.0, "2026-09-10"),
+                ("Svečana frizura", 50.0, 50.0, "2026-09-10"),
+            ]
+            c.executemany("INSERT INTO cjenik VALUES (?,?,?,?)", usluge)
+
+
 def dohvati_podatke():
-    conn = get_conn()
-    df = pd.read_sql_query(
-        """SELECT k.*, c.cijena, c.sidrena_cijena, c.datum_sidra
-           FROM klijenti k 
-           LEFT JOIN cjenik c ON k.usluga = c.usluga""",
-        conn,
-    )
-    conn.close()
-    return df
+    with get_conn() as conn:
+        return conn.read_sql(
+            """SELECT k.*, c.cijena, c.sidrena_cijena, c.datum_sidra
+               FROM klijenti k 
+               LEFT JOIN cjenik c ON k.usluga = c.usluga"""
+        )
 
 
 def generiraj_sve_slotove(datum_obj):
@@ -175,7 +325,6 @@ def izracunaj_slobodna_vremena(datum_obj, aktivni_df, edit_id):
 
 # --- UI POSTAVKE I RESPONZIVNI CSS ---
 st.set_page_config(page_title="Salon Manager Pro", layout="wide")
-init_db()
 
 st.markdown(
     """
@@ -219,6 +368,21 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+if "prijavljen" not in st.session_state:
+    st.session_state.prijavljen = False
+
+if not provjeri_lozinku():
+    st.stop()
+
+try:
+    init_db()
+except Exception as ex:
+    st.error(f"Greška pri spajanju na bazu podataka: {ex}")
+    st.info(
+        "Provjeri 'DATABASE_URL' u Streamlit Secretsima (ili u .streamlit/secrets.toml) i paket 'psycopg2-binary' u requirements.txt."
+    )
+    st.stop()
+
 if "edit_id" not in st.session_state:
     st.session_state.edit_id = None
 if "forma_ver" not in st.session_state:
@@ -228,7 +392,19 @@ if "mobile_form_open" not in st.session_state:
 if "status_poruka" not in st.session_state:
     st.session_state.status_poruka = None
 
-st.markdown("### ✂️ Salon Manager Pro")
+col_naslov, col_odjava = st.columns([4, 1])
+with col_naslov:
+    st.markdown("### ✂️ Salon Manager Pro")
+    if is_postgres():
+        st.caption("☁️ Povezano s cloud bazom (PostgreSQL)")
+    else:
+        st.caption("💻 Lokalna baza (SQLite)")
+
+with col_odjava:
+    if get_secret_value("APP_PASSWORD") and st.button("Odjava", use_container_width=True):
+        st.session_state.prijavljen = False
+        st.session_state.edit_id = None
+        st.rerun()
 
 if st.session_state.status_poruka:
     st.success(st.session_state.status_poruka)
@@ -240,8 +416,8 @@ if not aktivni.empty:
     aktivni = aktivni.sort_values(by="datum")
 
 with get_conn() as conn:
-    popis_usluga = pd.read_sql_query(
-        "SELECT usluga FROM cjenik ORDER BY usluga", conn
+    popis_usluga = conn.read_sql(
+        "SELECT usluga FROM cjenik ORDER BY usluga"
     )["usluga"].tolist()
 
 # --- ZADANE VRIJEDNOSTI ZA UPIS / UREĐIVANJE TERMINA ---
@@ -366,7 +542,6 @@ def render_forma_termina(prefiks):
                                 (ime_cisto, n_tel.strip(), n_usl, s_str, e_str),
                             )
                             poruka = f"Spremljen novi termin za {ime_cisto} ({format_datum_hr(n_dat.strftime('%Y-%m-%d'))} u {n_vri})."
-                        conn.commit()
                     resetiraj_formu_i_zatvori(poruka)
                     st.rerun()
             else:
@@ -492,10 +667,9 @@ with tab3:
     )
 
     with get_conn() as conn:
-        df_c = pd.read_sql_query(
+        df_c = conn.read_sql(
             """SELECT usluga, cijena, sidrena_cijena, COALESCE(datum_sidra, '2026-09-10') AS datum_sidra 
-               FROM cjenik ORDER BY usluga""",
-            conn,
+               FROM cjenik ORDER BY usluga"""
         )
 
     col_forma_c, col_popis_c = st.columns([1, 1.2])
@@ -573,7 +747,6 @@ with tab3:
                                 sidrena_str,
                             ),
                         )
-                        conn.commit()
                     st.success("Cjenik je spremljen.")
                     st.rerun()
                 else:
@@ -584,7 +757,6 @@ with tab3:
                     conn.cursor().execute(
                         "DELETE FROM cjenik WHERE usluga=?", (odabrano,)
                     )
-                    conn.commit()
                 st.success(f"Usluga '{odabrano}' je obrisana.")
                 st.rerun()
 
