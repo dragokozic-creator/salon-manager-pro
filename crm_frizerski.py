@@ -39,26 +39,44 @@ def init_db():
         pass
 
     c.execute(
-        """CREATE TABLE IF NOT EXISTS cjenik (usluga TEXT PRIMARY KEY, cijena REAL)"""
+        """CREATE TABLE IF NOT EXISTS cjenik 
+                 (usluga TEXT PRIMARY KEY, cijena REAL, je_sidrena INTEGER DEFAULT 0)"""
     )
+    try:
+        c.execute("ALTER TABLE cjenik ADD COLUMN je_sidrena INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+
     c.execute("SELECT COUNT(*) FROM cjenik")
     if c.fetchone()[0] == 0:
         usluge = [
-            ("Šišanje", 15.0),
-            ("Bojanje", 40.0),
-            ("Feniranje", 10.0),
-            ("Svečana frizura", 50.0),
+            ("Šišanje", 15.0, 0),
+            ("Bojanje", 40.0, 1),
+            ("Feniranje", 10.0, 0),
+            ("Svečana frizura", 50.0, 1),
         ]
-        c.executemany("INSERT INTO cjenik VALUES (?,?)", usluge)
+        c.executemany("INSERT INTO cjenik VALUES (?,?,?)", usluge)
 
     conn.commit()
     conn.close()
 
 
+def formatiraj_cijenu(cijena, je_sidrena=0):
+    if pd.isna(cijena) or cijena is None:
+        return "—"
+    try:
+        iznos = f"{float(cijena):.2f} €"
+        return f"od {iznos}" if int(je_sidrena or 0) == 1 else iznos
+    except (ValueError, TypeError):
+        return str(cijena)
+
+
 def dohvati_podatke():
     conn = get_conn()
     df = pd.read_sql_query(
-        "SELECT k.*, c.cijena FROM klijenti k LEFT JOIN cjenik c ON k.usluga = c.usluga",
+        """SELECT k.*, c.cijena, COALESCE(c.je_sidrena, 0) AS je_sidrena 
+           FROM klijenti k 
+           LEFT JOIN cjenik c ON k.usluga = c.usluga""",
         conn,
     )
     conn.close()
@@ -97,7 +115,7 @@ aktivni = svi_podaci[svi_podaci["status"] == 0]
 # --- SIDEBAR: PAMETNI UPIS ---
 st.sidebar.header("Uredi / Novi Termin")
 with get_conn() as conn:
-    popis_usluga = pd.read_sql_query("SELECT usluga FROM cjenik", conn)[
+    popis_usluga = pd.read_sql_query("SELECT usluga FROM cjenik ORDER BY usluga", conn)[
         "usluga"
     ].tolist()
 
@@ -221,10 +239,11 @@ with tab1:
                 with st.container(border=True):
                     c1, c2, c3 = st.columns([3, 2, 1.2])
                     vri = f"{siguran_split(red['datum'], 1)} - {siguran_split(red['kraj_termina'], 1)}"
+                    cijena_prikaz = formatiraj_cijenu(red["cijena"], red.get("je_sidrena", 0))
                     c1.write(
                         f"**{red['ime']}** \n{red['usluga']} | {siguran_split(red['datum'], 0)}"
                     )
-                    c2.write(f"⏰ {vri}  \n💰 {red['cijena']} €")
+                    c2.write(f"⏰ {vri}  \n💰 {cijena_prikaz}")
                     bc1, bc2, bc3 = c3.columns(3)
                     if bc1.button("✔️", key=f"ok_{red['id']}"):
                         with get_conn() as conn:
@@ -259,9 +278,13 @@ with tab2:
     st.subheader("📂 Obavljeni termini")
     prosli = svi_podaci[svi_podaci["status"] == 1]
     if not prosli.empty:
-        st.metric("Ukupno zarađeno", f"{prosli['cijena'].sum():.2f} €")
+        st.metric("Ukupno zarađeno (osnovica)", f"{prosli['cijena'].fillna(0).sum():.2f} €")
+        prosli_prikaz = prosli.copy()
+        prosli_prikaz["Cijena"] = prosli_prikaz.apply(
+            lambda r: formatiraj_cijenu(r["cijena"], r.get("je_sidrena", 0)), axis=1
+        )
         st.dataframe(
-            prosli[["ime", "usluga", "datum", "cijena"]],
+            prosli_prikaz[["ime", "usluga", "datum", "Cijena"]],
             use_container_width=True,
             hide_index=True,
         )
@@ -269,20 +292,87 @@ with tab2:
         st.info("Arhiva je prazna.")
 
 with tab3:
-    st.subheader("💰 Cjenik")
-    c_l, c_d = st.columns(2)
+    st.subheader("💰 Cjenik i sidrene cijene")
+    c_l, c_d = st.columns([1.2, 1])
+
     with get_conn() as conn:
-        df_c = pd.read_sql_query("SELECT * FROM cjenik", conn)
+        df_c = pd.read_sql_query(
+            "SELECT usluga, cijena, COALESCE(je_sidrena, 0) AS je_sidrena FROM cjenik ORDER BY usluga",
+            conn,
+        )
+
     with c_l:
-        st.dataframe(df_c, use_container_width=True, hide_index=True)
+        if not df_c.empty:
+            df_c_prikaz = df_c.copy()
+            df_c_prikaz["Prikaz cijene"] = df_c_prikaz.apply(
+                lambda r: formatiraj_cijenu(r["cijena"], r["je_sidrena"]), axis=1
+            )
+            df_c_prikaz["Vrsta cijene"] = df_c_prikaz["je_sidrena"].apply(
+                lambda x: "Sidrena (od)" if int(x) == 1 else "Fiksna"
+            )
+            st.dataframe(
+                df_c_prikaz[["usluga", "Prikaz cijene", "Vrsta cijene"]],
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("Cjenik je prazan.")
+
     with c_d:
-        n_u = st.text_input("Naziv usluge")
-        n_c = st.number_input("Cijena (€)", min_value=0.0, step=0.5)
-        if st.button("Spremi uslugu"):
-            if n_u:
+        opcije_uredjivanja = ["➕ Nova usluga"] + df_c["usluga"].tolist()
+        odabrano = st.selectbox("Odaberi uslugu za uređivanje ili dodaj novu", opcije_uredjivanja)
+
+        if odabrano == "➕ Nova usluga":
+            naziv_def = ""
+            cijena_def = 0.0
+            sidrena_def = False
+        else:
+            red_c = df_c[df_c["usluga"] == odabrano].iloc[0]
+            naziv_def = str(red_c["usluga"])
+            cijena_def = float(red_c["cijena"] or 0.0)
+            sidrena_def = bool(int(red_c["je_sidrena"] or 0))
+
+        with st.form("forma_cjenik"):
+            n_u = st.text_input("Naziv usluge", value=naziv_def)
+            n_c = st.number_input("Cijena (€)", min_value=0.0, step=0.5, value=cijena_def)
+            n_sidrena = st.checkbox(
+                "Sidrena cijena (prikazuje se kao 'od ... €')",
+                value=sidrena_def,
+                help="Koristi za cijene koje su početne/orijentacijske i mogu rasti ovisno o usluzi.",
+            )
+
+            col_spremi, col_obrisi = st.columns(2)
+            spremi_klik = col_spremi.form_submit_button("Spremi cijenu")
+            obrisi_klik = col_obrisi.form_submit_button(
+                "Obriši uslugu", disabled=(odabrano == "➕ Nova usluga")
+            )
+
+            if spremi_klik:
+                if n_u.strip():
+                    sidrena_int = 1 if n_sidrena else 0
+                    with get_conn() as conn:
+                        c = conn.cursor()
+                        if odabrano != "➕ Nova usluga" and odabrano != n_u.strip():
+                            c.execute(
+                                "DELETE FROM cjenik WHERE usluga=?", (odabrano,)
+                            )
+                        c.execute(
+                            """INSERT INTO cjenik (usluga, cijena, je_sidrena) 
+                               VALUES (?, ?, ?)
+                               ON CONFLICT(usluga) DO UPDATE SET 
+                                   cijena = excluded.cijena, 
+                                   je_sidrena = excluded.je_sidrena""",
+                            (n_u.strip(), float(n_c), sidrena_int),
+                        )
+                        conn.commit()
+                    st.success("Cjenik je ažuriran.")
+                    st.rerun()
+                else:
+                    st.error("Upiši naziv usluge.")
+
+            if obrisi_klik and odabrano != "➕ Nova usluga":
                 with get_conn() as conn:
-                    conn.cursor().execute(
-                        "INSERT OR REPLACE INTO cjenik VALUES (?,?)", (n_u, n_c)
-                    )
+                    conn.cursor().execute("DELETE FROM cjenik WHERE usluga=?", (odabrano,))
                     conn.commit()
+                st.success(f"Usluga '{odabrano}' je obrisana.")
                 st.rerun()
