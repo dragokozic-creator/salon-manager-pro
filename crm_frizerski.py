@@ -79,7 +79,6 @@ def init_db():
     except sqlite3.OperationalError:
         pass
 
-    # Postojećim redovima u cjeniku popuni sidrenu cijenu i datum ako nedostaju
     c.execute(
         """UPDATE cjenik 
            SET sidrena_cijena = cijena 
@@ -147,25 +146,95 @@ def siguran_split(tekst, index):
     return "?"
 
 
-# --- UI POSTAVKE ---
+def izracunaj_slobodna_vremena(datum_obj, aktivni_df, edit_id):
+    svi_slotovi_obj = generiraj_sve_slotove(datum_obj)
+    zauzeti_za_dan = (
+        aktivni_df[aktivni_df["datum"].astype(str).str.contains(str(datum_obj), na=False)]
+        if not aktivni_df.empty
+        else pd.DataFrame()
+    )
+
+    dostupna_vremena = []
+    for slot in svi_slotovi_obj:
+        je_zauzeto = False
+        for _, r in zauzeti_za_dan.iterrows():
+            try:
+                if edit_id and r["id"] == edit_id:
+                    continue
+                s = datetime.strptime(str(r["datum"]), "%Y-%m-%d %H:%M")
+                e = datetime.strptime(str(r["kraj_termina"]), "%Y-%m-%d %H:%M")
+                if s <= slot < e:
+                    je_zauzeto = True
+                    break
+            except Exception:
+                pass
+        if not je_zauzeto:
+            dostupna_vremena.append(slot.strftime("%H:%M"))
+    return dostupna_vremena
+
+
+# --- UI POSTAVKE I RESPONZIVNI CSS ---
 st.set_page_config(page_title="Salon Manager Pro", layout="wide")
 init_db()
+
+st.markdown(
+    """
+    <style>
+    .block-container {
+        padding-top: 1.2rem;
+        padding-bottom: 2.5rem;
+    }
+    .stButton > button {
+        min-height: 2.6rem;
+        border-radius: 0.55rem;
+        font-weight: 500;
+    }
+    .termin-meta {
+        color: #6b7280;
+        font-size: 0.9rem;
+    }
+    .sidrena-tekst {
+        color: #4b5563;
+        font-size: 0.85rem;
+        font-style: italic;
+    }
+    @media (max-width: 768px) {
+        .block-container {
+            padding-top: 0.8rem;
+            padding-left: 0.75rem;
+            padding-right: 0.75rem;
+        }
+        div[data-testid="stTabs"] button {
+            padding-left: 0.55rem;
+            padding-right: 0.55rem;
+            font-size: 0.88rem;
+        }
+        .stButton > button {
+            min-height: 2.9rem;
+            width: 100%;
+        }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 if "edit_id" not in st.session_state:
     st.session_state.edit_id = None
 
-tab1, tab2, tab3 = st.tabs(["📅 Aktivni Termini", "✅ Obavljeni Termini", "💰 Cjenik"])
+st.markdown("### ✂️ Salon Manager Pro")
 
 svi_podaci = dohvati_podatke()
-aktivni = svi_podaci[svi_podaci["status"] == 0]
+aktivni = svi_podaci[svi_podaci["status"] == 0].copy()
+if not aktivni.empty:
+    aktivni = aktivni.sort_values(by="datum")
 
-# --- SIDEBAR: PAMETNI UPIS ---
-st.sidebar.header("Uredi / Novi Termin")
 with get_conn() as conn:
     popis_usluga = pd.read_sql_query(
         "SELECT usluga FROM cjenik ORDER BY usluga", conn
     )["usluga"].tolist()
 
+# --- ZADANE VRIJEDNOSTI ZA UPIS / UREĐIVANJE TERMINA ---
 ime_def, tel_def, usl_def = "", "", popis_usluga[0] if popis_usluga else ""
 datum_def = datetime.now()
 trajanje_def = 30
@@ -184,147 +253,166 @@ if st.session_state.edit_id:
                 trajanje_def = 30
         except Exception:
             pass
-        st.sidebar.warning(f"Uređujete klijenta ID: {st.session_state.edit_id}")
 
-# --- FILTRIRANJE DOSTUPNIH VREMENA ZA ODABRANI DATUM ---
-n_dat = st.sidebar.date_input("Datum", datum_def.date())
-svi_slotovi_obj = generiraj_sve_slotove(n_dat)
-zauzeti_za_dan = (
-    aktivni[aktivni["datum"].astype(str).str.contains(str(n_dat), na=False)]
-    if not aktivni.empty
-    else pd.DataFrame()
-)
 
-dostupna_vremena = []
-for slot in svi_slotovi_obj:
-    je_zauzeto = False
-    for _, r in zauzeti_za_dan.iterrows():
-        try:
-            if st.session_state.edit_id and r["id"] == st.session_state.edit_id:
-                continue
-            s = datetime.strptime(str(r["datum"]), "%Y-%m-%d %H:%M")
-            e = datetime.strptime(str(r["kraj_termina"]), "%Y-%m-%d %H:%M")
-            if s <= slot < e:
-                je_zauzeto = True
-                break
-        except Exception:
-            pass
-    if not je_zauzeto:
-        dostupna_vremena.append(slot.strftime("%H:%M"))
+def render_forma_termina(prefiks):
+    if st.session_state.edit_id:
+        st.info(f"Uređujete termin klijenta #{st.session_state.edit_id}")
 
-trenutno_vrijeme_tekst = datum_def.strftime("%H:%M")
-if st.session_state.edit_id and trenutno_vrijeme_tekst not in dostupna_vremena:
-    dostupna_vremena.append(trenutno_vrijeme_tekst)
-    dostupna_vremena.sort()
-
-with st.sidebar.form("forma_rezervacija"):
-    n_ime = st.text_input("Ime i prezime", value=ime_def)
-    n_tel = st.text_input("Telefon", value=tel_def)
-    n_usl = st.selectbox(
-        "Usluga",
-        popis_usluga,
-        index=popis_usluga.index(usl_def) if usl_def in popis_usluga else 0,
+    n_dat = st.date_input("Datum termina", datum_def.date(), key=f"{prefiks}_dat")
+    dostupna_vremena = izracunaj_slobodna_vremena(
+        n_dat, aktivni, st.session_state.edit_id
     )
+    trenutno_vrijeme_tekst = datum_def.strftime("%H:%M")
+    if st.session_state.edit_id and trenutno_vrijeme_tekst not in dostupna_vremena:
+        dostupna_vremena.append(trenutno_vrijeme_tekst)
+        dostupna_vremena.sort()
 
-    n_vri = st.selectbox(
-        "Dostupno vrijeme (08-16h)",
-        dostupna_vremena,
-        index=(
-            dostupna_vremena.index(trenutno_vrijeme_tekst)
-            if trenutno_vrijeme_tekst in dostupna_vremena
-            else 0
-        ),
-    )
+    with st.form(f"forma_rezervacija_{prefiks}"):
+        n_ime = st.text_input("Ime i prezime", value=ime_def)
+        n_tel = st.text_input("Telefon", value=tel_def)
+        n_usl = st.selectbox(
+            "Usluga",
+            popis_usluga if popis_usluga else ["Šišanje"],
+            index=popis_usluga.index(usl_def) if usl_def in popis_usluga else 0,
+        )
 
-    n_trajanje = st.select_slider(
-        "Trajanje (min)", options=[30, 60, 90, 120, 180], value=trajanje_def
-    )
-
-    if st.form_submit_button("Spremi"):
-        if n_ime and n_tel and n_vri:
-            start_dt = datetime.combine(
-                n_dat, datetime.strptime(n_vri, "%H:%M").time()
-            )
-            kraj_dt = start_dt + timedelta(minutes=n_trajanje)
-            s_str, e_str = (
-                start_dt.strftime("%Y-%m-%d %H:%M"),
-                kraj_dt.strftime("%Y-%m-%d %H:%M"),
-            )
-
-            if kraj_dt.time() > datetime.strptime(
-                "16:00", "%H:%M"
-            ).time() and kraj_dt.time() != datetime.strptime("00:00", "%H:%M").time():
-                st.error("❌ Termin izlazi iz radnog vremena!")
-            else:
-                with get_conn() as conn:
-                    c = conn.cursor()
-                    if st.session_state.edit_id:
-                        c.execute(
-                            "UPDATE klijenti SET ime=?, telefon=?, usluga=?, datum=?, kraj_termina=? WHERE id=?",
-                            (n_ime, n_tel, n_usl, s_str, e_str, st.session_state.edit_id),
-                        )
-                    else:
-                        c.execute(
-                            "INSERT INTO klijenti (ime, telefon, usluga, datum, kraj_termina, status) VALUES (?,?,?,?,?,0)",
-                            (n_ime, n_tel, n_usl, s_str, e_str),
-                        )
-                    conn.commit()
-                st.session_state.edit_id = None
-                st.rerun()
-
-if st.sidebar.button("Odustani / Novi"):
-    st.session_state.edit_id = None
-    st.rerun()
-
-# --- GLAVNI PRIKAZ ---
-with tab1:
-    col_lista, col_razmak, col_slobodno = st.columns([3, 0.1, 0.8])
-    with col_lista:
-        st.subheader("📅 Aktivni termini")
-        if not aktivni.empty:
-            for _, red in aktivni.iterrows():
-                with st.container(border=True):
-                    c1, c2, c3 = st.columns([3, 2.2, 1.2])
-                    vri = f"{siguran_split(red['datum'], 1)} - {siguran_split(red['kraj_termina'], 1)}"
-                    sidrena_txt = format_sidrena_oznaka(
-                        red.get("sidrena_cijena"), red.get("datum_sidra")
-                    )
-                    c1.write(
-                        f"**{red['ime']}** \n{red['usluga']} | {siguran_split(red['datum'], 0)}"
-                    )
-                    c2.write(
-                        f"⏰ {vri}  \n💰 {format_eur(red['cijena'])}  \n_{sidrena_txt}_"
-                    )
-                    bc1, bc2, bc3 = c3.columns(3)
-                    if bc1.button("✔️", key=f"ok_{red['id']}"):
-                        with get_conn() as conn:
-                            conn.cursor().execute(
-                                "UPDATE klijenti SET status=1 WHERE id=?",
-                                (red["id"],),
-                            )
-                        st.rerun()
-                    if bc2.button("📝", key=f"ed_{red['id']}"):
-                        st.session_state.edit_id = red["id"]
-                        st.rerun()
-                    if bc3.button("🗑️", key=f"dl_{red['id']}"):
-                        with get_conn() as conn:
-                            conn.cursor().execute(
-                                "DELETE FROM klijenti WHERE id=?", (red["id"],)
-                            )
-                        st.rerun()
-        else:
-            st.info("Nema aktivnih termina.")
-
-    with col_slobodno:
-        st.subheader("🔍 Slobodno")
         if dostupna_vremena:
-            grid_cols = st.columns(2)
-            for idx, s in enumerate(dostupna_vremena):
-                grid_cols[idx % 2].write(f" `{s}`")
+            n_vri = st.selectbox(
+                "Dostupno vrijeme (08–16h)",
+                dostupna_vremena,
+                index=(
+                    dostupna_vremena.index(trenutno_vrijeme_tekst)
+                    if trenutno_vrijeme_tekst in dostupna_vremena
+                    else 0
+                ),
+            )
         else:
-            st.error("Nema slobodno.")
+            n_vri = None
+            st.warning("Nema slobodnih termina za odabrani datum.")
 
-# --- ARHIVA I CJENIK ---
+        n_trajanje = st.select_slider(
+            "Trajanje (min)", options=[30, 60, 90, 120, 180], value=trajanje_def
+        )
+
+        if st.form_submit_button("💾 Spremi termin", use_container_width=True):
+            if n_ime.strip() and n_tel.strip() and n_vri:
+                start_dt = datetime.combine(
+                    n_dat, datetime.strptime(n_vri, "%H:%M").time()
+                )
+                kraj_dt = start_dt + timedelta(minutes=n_trajanje)
+                s_str = start_dt.strftime("%Y-%m-%d %H:%M")
+                e_str = kraj_dt.strftime("%Y-%m-%d %H:%M")
+
+                if kraj_dt.time() > datetime.strptime(
+                    "16:00", "%H:%M"
+                ).time() and kraj_dt.time() != datetime.strptime("00:00", "%H:%M").time():
+                    st.error("❌ Termin izlazi iz radnog vremena (16:00)!")
+                else:
+                    with get_conn() as conn:
+                        c = conn.cursor()
+                        if st.session_state.edit_id:
+                            c.execute(
+                                "UPDATE klijenti SET ime=?, telefon=?, usluga=?, datum=?, kraj_termina=? WHERE id=?",
+                                (
+                                    n_ime.strip(),
+                                    n_tel.strip(),
+                                    n_usl,
+                                    s_str,
+                                    e_str,
+                                    st.session_state.edit_id,
+                                ),
+                            )
+                        else:
+                            c.execute(
+                                "INSERT INTO klijenti (ime, telefon, usluga, datum, kraj_termina, status) VALUES (?,?,?,?,?,0)",
+                                (n_ime.strip(), n_tel.strip(), n_usl, s_str, e_str),
+                            )
+                        conn.commit()
+                    st.session_state.edit_id = None
+                    st.rerun()
+            else:
+                st.error("Ispuni ime, telefon i vrijeme.")
+
+    if st.session_state.edit_id or st.button(
+        "➕ Novi termin", key=f"{prefiks}_novi", use_container_width=True
+    ):
+        st.session_state.edit_id = None
+        st.rerun()
+
+    return n_dat, dostupna_vremena
+
+
+# Sidebar na širim ekranima
+with st.sidebar:
+    st.header("Uredi / Novi Termin")
+    render_forma_termina("side")
+
+tab1, tab2, tab3 = st.tabs(["📅 Aktivni", "✅ Obavljeni", "💰 Cjenik"])
+
+# --- TAB 1: AKTIVNI TERMINI ---
+with tab1:
+    with st.expander(
+        "✏️ Uređivanje termina" if st.session_state.edit_id else "➕ Novi termin (brzi upis)",
+        expanded=bool(st.session_state.edit_id),
+    ):
+        n_dat_mob, dostupna_mob = render_forma_termina("mob")
+
+    with st.expander("🔍 Slobodni termini za odabrani dan", expanded=False):
+        pregled_dat = st.date_input(
+            "Datum za pregled slobodnih slotova",
+            value=datum_def.date(),
+            key="pregled_slobodno_dat",
+        )
+        slobodni_slotovi = izracunaj_slobodna_vremena(
+            pregled_dat, aktivni, st.session_state.edit_id
+        )
+        if slobodni_slotovi:
+            st.write(" ".join([f"`{s}`" for s in slobodni_slotovi]))
+        else:
+            st.warning("Nema slobodnih termina za odabrani dan.")
+
+    st.subheader("📅 Aktivni termini")
+    if not aktivni.empty:
+        for _, red in aktivni.iterrows():
+            with st.container(border=True):
+                dan_str = format_datum_hr(siguran_split(red["datum"], 0))
+                vri_str = f"{siguran_split(red['datum'], 1)} – {siguran_split(red['kraj_termina'], 1)}"
+                sidrena_txt = format_sidrena_oznaka(
+                    red.get("sidrena_cijena"), red.get("datum_sidra")
+                )
+
+                st.markdown(f"**{red['ime']}** · {red['usluga']}")
+                st.markdown(
+                    f"<div class='termin-meta'>📆 {dan_str} &nbsp;|&nbsp; ⏰ {vri_str} &nbsp;|&nbsp; 📞 {red['telefon']}</div>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    f"**💰 {format_eur(red['cijena'])}** &nbsp; <span class='sidrena-tekst'>({sidrena_txt})</span>",
+                    unsafe_allow_html=True,
+                )
+
+                b1, b2, b3 = st.columns(3)
+                if b1.button("✔️ Završi", key=f"ok_{red['id']}", use_container_width=True):
+                    with get_conn() as conn:
+                        conn.cursor().execute(
+                            "UPDATE klijenti SET status=1 WHERE id=?",
+                            (red["id"],),
+                        )
+                    st.rerun()
+                if b2.button("📝 Uredi", key=f"ed_{red['id']}", use_container_width=True):
+                    st.session_state.edit_id = red["id"]
+                    st.rerun()
+                if b3.button("🗑️ Obriši", key=f"dl_{red['id']}", use_container_width=True):
+                    with get_conn() as conn:
+                        conn.cursor().execute(
+                            "DELETE FROM klijenti WHERE id=?", (red["id"],)
+                        )
+                    st.rerun()
+    else:
+        st.info("Nema aktivnih termina.")
+
+# --- TAB 2: OBAVLJENI TERMINI ---
 with tab2:
     st.subheader("📂 Obavljeni termini")
     prosli = svi_podaci[svi_podaci["status"] == 1]
@@ -333,26 +421,29 @@ with tab2:
             "Ukupno zarađeno (trenutna cijena)",
             f"{prosli['cijena'].fillna(0).sum():.2f} €",
         )
-        prosli_prikaz = prosli.copy()
-        prosli_prikaz["Trenutna cijena"] = prosli_prikaz["cijena"].apply(format_eur)
-        prosli_prikaz["Sidrena cijena"] = prosli_prikaz.apply(
-            lambda r: format_sidrena_oznaka(r.get("sidrena_cijena"), r.get("datum_sidra")),
-            axis=1,
-        )
-        st.dataframe(
-            prosli_prikaz[["ime", "usluga", "datum", "Trenutna cijena", "Sidrena cijena"]],
-            use_container_width=True,
-            hide_index=True,
-        )
+        for _, r_p in prosli.iterrows():
+            with st.container(border=True):
+                sidrena_p = format_sidrena_oznaka(
+                    r_p.get("sidrena_cijena"), r_p.get("datum_sidra")
+                )
+                st.markdown(f"**{r_p['ime']}** · {r_p['usluga']}")
+                st.markdown(
+                    f"<div class='termin-meta'>🕒 {r_p['datum']} &nbsp;|&nbsp; 💰 {format_eur(r_p['cijena'])}</div>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    f"<div class='sidrena-tekst'>{sidrena_p}</div>",
+                    unsafe_allow_html=True,
+                )
     else:
         st.info("Arhiva je prazna.")
 
+# --- TAB 3: CJENIK I SIDRENE CIJENE ---
 with tab3:
     st.subheader("💰 Cjenik i sidrene cijene")
     st.caption(
         "Uz trenutnu cijenu prikazuje se i sidrena cijena na referentni dan (10.09.2026. za postojeće usluge, odnosno dan uvođenja usluge ako je uvedena nakon 10.09.2026.)."
     )
-    c_l, c_d = st.columns([1.3, 1])
 
     with get_conn() as conn:
         df_c = pd.read_sql_query(
@@ -361,26 +452,12 @@ with tab3:
             conn,
         )
 
-    with c_l:
-        if not df_c.empty:
-            df_c_prikaz = df_c.copy()
-            df_c_prikaz["Trenutna cijena"] = df_c_prikaz["cijena"].apply(format_eur)
-            df_c_prikaz["Sidrena cijena"] = df_c_prikaz.apply(
-                lambda r: format_sidrena_oznaka(r["sidrena_cijena"], r["datum_sidra"]),
-                axis=1,
-            )
-            st.dataframe(
-                df_c_prikaz[["usluga", "Trenutna cijena", "Sidrena cijena"]],
-                use_container_width=True,
-                hide_index=True,
-            )
-        else:
-            st.info("Cjenik je prazan.")
+    col_forma_c, col_popis_c = st.columns([1, 1.2])
 
-    with c_d:
+    with col_forma_c:
         opcije_uredjivanja = ["➕ Nova usluga"] + df_c["usluga"].tolist()
         odabrano = st.selectbox(
-            "Odaberi uslugu za uređivanje ili dodaj novu", opcije_uredjivanja
+            "Uredi postojeću uslugu ili dodaj novu", opcije_uredjivanja
         )
 
         if odabrano == "➕ Nova usluga":
@@ -417,10 +494,14 @@ with tab3:
                 help="Zadano 10.09.2026.; za usluge nastale nakon tog datuma odaberi datum nastanka/ponude.",
             )
 
-            col_spremi, col_obrisi = st.columns(2)
-            spremi_klik = col_spremi.form_submit_button("Spremi cijenu")
-            obrisi_klik = col_obrisi.form_submit_button(
-                "Obriši uslugu", disabled=(odabrano == "➕ Nova usluga")
+            b_spremi, b_obrisi = st.columns(2)
+            spremi_klik = b_spremi.form_submit_button(
+                "💾 Spremi", use_container_width=True
+            )
+            obrisi_klik = b_obrisi.form_submit_button(
+                "🗑️ Obriši",
+                disabled=(odabrano == "➕ Nova usluga"),
+                use_container_width=True,
             )
 
             if spremi_klik:
@@ -447,7 +528,7 @@ with tab3:
                             ),
                         )
                         conn.commit()
-                    st.success("Cjenik i sidrena cijena su spremljeni.")
+                    st.success("Cjenik je spremljen.")
                     st.rerun()
                 else:
                     st.error("Upiši naziv usluge.")
@@ -460,3 +541,19 @@ with tab3:
                     conn.commit()
                 st.success(f"Usluga '{odabrano}' je obrisana.")
                 st.rerun()
+
+    with col_popis_c:
+        st.markdown("**Popis usluga**")
+        if not df_c.empty:
+            for _, r_c in df_c.iterrows():
+                with st.container(border=True):
+                    sidrena_c = format_sidrena_oznaka(
+                        r_c["sidrena_cijena"], r_c["datum_sidra"]
+                    )
+                    st.markdown(f"**{r_c['usluga']}** — **{format_eur(r_c['cijena'])}**")
+                    st.markdown(
+                        f"<div class='sidrena-tekst'>{sidrena_c}</div>",
+                        unsafe_allow_html=True,
+                    )
+        else:
+            st.info("Cjenik je prazan.")
